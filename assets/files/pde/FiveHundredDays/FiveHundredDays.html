@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Five Hundred Days — Tracy &amp; Casey</title>
+<style>
+  @font-face {
+    font-family: FiveHundredRounded;
+    src: url("./font/ArialRoundedMTBold.ttf") format("truetype");
+    font-style: normal;
+    font-weight: 400;
+  }
+  @font-face {
+    font-family: FiveHundredCondensed;
+    src: url("./font/AvenirNextCondensed-Regular.ttf") format("truetype");
+    font-style: normal;
+    font-weight: 400;
+  }
+  @font-face {
+    font-family: FiveHundredInstitute;
+    src: url("./font/YuKyo_Yoko-Medium.ttc");
+    font-style: normal;
+    font-weight: 400;
+  }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: white; overflow: hidden; }
+  body { display: flex; flex-direction: column; height: 100dvh; }
+  .animation { flex: 1; min-height: 0; width: 100%; }
+  canvas { display: block; width: 100%; height: 100%; }
+  .controls { flex: none; width: 100%; text-align: center; padding: 10px 0; }
+  #accelerate { font: 14px "FiveHundredRounded", sans-serif; color: #9e5ac6; background: white; border: 1px solid #d9bfe8; border-radius: 5px; padding: 8px 16px; cursor: pointer; }
+  #accelerate:hover { background: #faf5fd; }
+  #accelerate:focus-visible { outline: 2px solid #9e5ac6; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<div class="animation"><canvas id="scene" width="1080" height="720" aria-label="Five Hundred Days"></canvas></div>
+<div class="controls"><button id="accelerate" type="button" aria-label="Playback speed: 1 times. Click to accelerate.">Speed: 1×</button></div>
+<script>
+(() => {
+  'use strict';
+  // Native Canvas translation of FiveHundredDays.pde. All drawing uses the
+  // original 1080 × 720 coordinates, fitted proportionally to the window.
+  const WIDTH = 1080, HEIGHT = 720, MAP_TOP = 180;
+  const DAY_MS = 86400000, BUBBLE_COUNT = 500, DAY_DURATION = .13;
+  const BLUE = '#8098f0', PINK = '#f08098', PURPLE = '#9e5ac6';
+  const FONT = {
+    rounded: '"FiveHundredRounded", "Arial Rounded MT Bold", sans-serif',
+    condensed: '"FiveHundredCondensed", "Avenir Next Condensed", sans-serif',
+    institute: '"FiveHundredInstitute", "YuKyo_Yoko-Medium", serif'
+  };
+  const MONTHS = ['Jan.', 'Feb.', 'Mar.', 'Apr.', 'May', 'June', 'July', 'Aug.', 'Sept.', 'Oct.', 'Nov.', 'Dec.'];
+  const canvas = document.getElementById('scene'), ctx = canvas.getContext('2d');
+  const state = { days: [], bubbles: [], bubbleDates: [], assets: new Map(), phase: 'empty', elapsed: 0,
+    count: 0, selected: -1, pulse: 0, last: 0, speed: 1 };
+  const viewport = {scale: 1, x: 0, y: 0};
+  const speeds = [1, 2, 4, 8];
+  const accelerate = document.getElementById('accelerate');
+  accelerate.addEventListener('click', () => {
+    state.speed = speeds[(speeds.indexOf(state.speed) + 1) % speeds.length];
+    accelerate.textContent = `Speed: ${state.speed}×`;
+    accelerate.setAttribute('aria-label', `Playback speed: ${state.speed} times. Click to change speed.`);
+  });
+  const ease = t => { t = Math.max(0, Math.min(1, t)); return (3 - 2 * t) * t * t; };
+  const lerp = (a, b, t) => a * (1 - t) + b * t;
+  const ordinal = d => (d % 100 >= 11 && d % 100 <= 13) ? 'th' : ({1:'st',2:'nd',3:'rd'}[d % 10] || 'th');
+  const dateKey = d => `${d.getUTCFullYear()}.${String(d.getUTCMonth()+1).padStart(2,'0')}.${String(d.getUTCDate()).padStart(2,'0')}`;
+  const displayDate = d => `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}${ordinal(d.getUTCDate())}, ${d.getUTCFullYear()}`;
+  const shortDate = d => `${d.getUTCFullYear()}.${d.getUTCMonth()+1}.${d.getUTCDate()}`;
+
+  function parseCSV(content, filename, requiredHeaders) {
+    // Quoted commas, embedded newlines, escaped quotes, BOM, and CRLF are supported.
+    const text = content.replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [], value = '', quoted = false, closedQuote = false;
+    function field() { row.push(value.trim()); value = ''; closedQuote = false; }
+    function record() { field(); if (row.some(cell => cell !== '')) rows.push(row); row = []; }
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quoted) {
+        if (ch === '"' && text[i + 1] === '"') { value += '"'; i++; }
+        else if (ch === '"') { quoted = false; closedQuote = true; }
+        else value += ch;
+      } else if (ch === '"') {
+        if (value.trim() || closedQuote) throw new Error(`${filename}: unexpected quote.`);
+        value = ''; quoted = true;
+      } else if (ch === ',') field();
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        record();
+      } else if (closedQuote && !/\s/.test(ch)) throw new Error(`${filename}: unexpected text after a quoted field.`);
+      else if (!closedQuote) value += ch;
+    }
+    if (quoted) throw new Error(`${filename}: unclosed quoted field.`);
+    if (row.length || value.length || closedQuote) record();
+    if (!rows.length) throw new Error(`${filename}: the file is empty.`);
+    const headers = rows.shift().map(header => header.toLowerCase());
+    if (new Set(headers).size !== headers.length) throw new Error(`${filename}: duplicate column headers.`);
+    for (const header of requiredHeaders) {
+      if (!headers.includes(header)) throw new Error(`${filename}: missing column "${header}".`);
+    }
+    return rows.map((cells, index) => {
+      if (cells.length !== headers.length) throw new Error(`${filename}: record ${index + 2} has ${cells.length} columns; expected ${headers.length}.`);
+      return Object.fromEntries(headers.map((header, i) => [header, cells[i]]));
+    });
+  }
+  function parseDate(value, filename) {
+    const match = /^(\d{4})\.(\d{1,2})\.(\d{1,2})$/.exec(value);
+    if (!match) throw new Error(`${filename}: invalid date "${value}"; expected YYYY.MM.DD.`);
+    const [, year, month, day] = match.map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+      throw new Error(`${filename}: invalid date "${value}".`);
+    }
+    return date;
+  }
+  function parsePerson(value, filename) {
+    const name = value.toLowerCase();
+    const person = name === 'teddy' ? 'tracy' : name;
+    if (person !== 'tracy' && person !== 'casey') throw new Error(`${filename}: unknown person "${value}"; expected Tracy or Casey.`);
+    return person;
+  }
+  function parseNumber(value, label, limit) {
+    const number = Number(value);
+    if (value === '' || !Number.isFinite(number) || Math.abs(number) > limit) throw new Error(`voyage.csv: invalid ${label} "${value}".`);
+    return number;
+  }
+  function parseData(voyageCSV, instituteCSV) {
+    const voyages = parseCSV(voyageCSV, 'voyage.csv', ['person','date','time_zone_adjusted','city','longitude','latitude'])
+      .map(row => {
+        if (!row.city) throw new Error('voyage.csv: city must not be empty.');
+        return {
+          person: parsePerson(row.person, 'voyage.csv'), date: parseDate(row.date, 'voyage.csv'),
+          location: {caption: row.city, zone: parseNumber(row.time_zone_adjusted, 'time_zone_adjusted', 24),
+            x: parseNumber(row.longitude, 'longitude', 180), y: parseNumber(row.latitude, 'latitude', 90)}
+        };
+      });
+    const institutes = parseCSV(instituteCSV, 'institute_history.csv', ['person','date','institute (en)'])
+      .map(row => ({person: parsePerson(row.person, 'institute_history.csv'),
+        date: parseDate(row.date, 'institute_history.csv'), institute: row['institute (en)']}));
+    if (!voyages.length) throw new Error('voyage.csv: at least one location record is required.');
+    return {voyages, institutes, album: []};
+  }
+
+  function samePlace(a, b) {
+    return Boolean(a && b && Math.abs(a.x - b.x) < 0.000001 && Math.abs(a.y - b.y) < 0.000001);
+  }
+
+  function buildDays(data) {
+    const events = new Map();
+    let first = Infinity, last = -Infinity;
+    function add(event, kind) {
+      const timestamp = event.date.getTime(), key = dateKey(event.date);
+      first = Math.min(first, timestamp); last = Math.max(last, timestamp);
+      if (!events.has(key)) events.set(key, {locations: {}, institutes: {}});
+      // Multiple entries for one person on one date use the last CSV row.
+      events.get(key)[kind][event.person] = kind === 'locations' ? event.location : event.institute;
+    }
+    data.voyages.forEach(event => add(event, 'locations'));
+    data.institutes.forEach(event => add(event, 'institutes'));
+    let tracy = null, casey = null, tracyInstitute = '', caseyInstitute = '';
+    const photos = new Map(data.album.map((file, index) => [file.slice(0,10), index]));
+    return Array.from({length: Math.round((last - first) / DAY_MS) + 1}, (_, index) => {
+      const date = new Date(first + index * DAY_MS), key = dateKey(date);
+      const event = events.get(key), fromT = tracy, fromC = casey;
+      if (event) {
+        if ('tracy' in event.locations) tracy = event.locations.tracy;
+        if ('casey' in event.locations) casey = event.locations.casey;
+        if ('tracy' in event.institutes) tracyInstitute = event.institutes.tracy;
+        if ('casey' in event.institutes) caseyInstitute = event.institutes.casey;
+      }
+      const moved = (before, after) => Boolean(before && after && !samePlace(before, after));
+      const traveled = moved(fromT, tracy) || moved(fromC, casey);
+      const zoneChanged = (before, after) => Boolean(before && after && before.zone !== after.zone);
+      const sameTimeDifference = Boolean(fromT && fromC && tracy && casey &&
+        Math.abs((tracy.zone - casey.zone) - (fromT.zone - fromC.zone)) < 0.000000001);
+      // Equal offset shifts at stationary locations need no visible transition.
+      const travel = traveled || (!sameTimeDifference && (zoneChanged(fromT, tracy) || zoneChanged(fromC, casey)));
+      const parted = Boolean(tracy && casey && !samePlace(tracy, casey));
+      const category = !tracy || !casey ? 10 : !parted ? 0 : tracy.zone === casey.zone ? 5 : 10;
+      const photo = photos.get(key) ?? -1;
+      return {date,dayIndex:index,tracy,casey,fromT:fromT || tracy,fromC:fromC || casey,tracyInstitute,caseyInstitute,travel,traveled,parted,photo,
+        image: photo >= 0 ? data.album[photo] : `N${1+category+Math.floor(Math.random()*5)}.png`};
+    });
+  }
+
+  function selectBubbleDates(days, target = BUBBLE_COUNT) {
+    if (days.length < target) throw new Error(`Exactly ${target} distinct bubble dates require at least ${target} days; the CSV range has ${days.length}.`);
+    // Endpoints anchor coverage of the full timeline. Photo and travel dates
+    // are mandatory; institute-only and UTC-offset-only changes are not travel.
+    const required = new Set([0, days.length - 1]);
+    days.forEach((day, i) => { if (day.photo >= 0 || day.traveled) required.add(i); });
+    if (required.size > target) throw new Error(`${required.size} photo/travel/boundary dates cannot fit in ${target} bubbles without dropping required dates.`);
+    const anchors = [...required].sort((a, b) => a - b);
+    const intervals = anchors.slice(1).map((right, i) => ({left: anchors[i], length: right - anchors[i], parts: 1}));
+    // For a maximum gap G, a gap D needs ceil(D/G)-1 additional dates.
+    // Binary search gives the smallest feasible maximum gap in whole days.
+    let low = 1, high = Math.max(1, days.length - 1);
+    while (low < high) {
+      const gap = Math.floor((low + high) / 2);
+      const needed = anchors.length + intervals.reduce((sum, interval) => sum + Math.ceil(interval.length / gap) - 1, 0);
+      if (needed <= target) high = gap; else low = gap + 1;
+    }
+    let count = anchors.length;
+    intervals.forEach(interval => { interval.parts = Math.ceil(interval.length / low); count += interval.parts - 1; });
+    // Use any remaining slots to divide the widest remaining intervals evenly.
+    while (count < target) {
+      let best = null;
+      for (const interval of intervals) {
+        if (interval.parts < interval.length && (!best || interval.length / interval.parts > best.length / best.parts)) best = interval;
+      }
+      if (!best) throw new Error('Not enough distinct dates for the requested bubbles.');
+      best.parts++; count++;
+    }
+    const selected = new Set(anchors);
+    intervals.forEach(({left, length, parts}) => {
+      for (let i = 1; i < parts; i++) selected.add(left + Math.floor(i * length / parts));
+    });
+    const dates = [...selected].sort((a, b) => a - b);
+    const ranks = new Map(dates.map((dayIndex, rank) => [dayIndex, rank]));
+    days.forEach((day, index) => { day.bubbleIndex = ranks.get(index) ?? -1; });
+    return dates;
+  }
+
+  async function discoverAlbum() {
+    // The CSVs replace the old album list as well as the travel/institute data.
+    // Where directory listings are enabled, retain all date-prefixed photo names.
+    try {
+      const response = await fetch('./image/album/', {signal: AbortSignal.timeout(3000)});
+      if (!response.ok) return [];
+      const html = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const directory = new URL('./image/album/', location.href);
+      return [...new Set([...html.querySelectorAll('a[href]')].flatMap(link => {
+        const url = new URL(link.getAttribute('href'), directory);
+        if (url.origin !== directory.origin || url.pathname.slice(0, url.pathname.lastIndexOf('/') + 1) !== directory.pathname) return [];
+        const name = decodeURIComponent(url.pathname.slice(directory.pathname.length));
+        return /^\d{4}\.\d{2}\.\d{2}.*\.(?:jpe?g|png|webp)$/i.test(name) ? [name] : [];
+      }))];
+    } catch { return []; }
+  }
+  function assetRequests(data) {
+    const paths = ['image/teddy-logo.jpg','image/casey-logo.jpg','image/map.jpg','video/opening.png'];
+    for (let n=1;n<=15;n++) paths.push(`image/bubble/thumbnail/Cutting${n}.png`, `image/bubble/N${n}.png`);
+    for (const name of data.album) paths.push(`image/album/${name}`, `image/album/thumbnail/${name}`);
+    return paths;
+  }
+
+  async function loadImage(url) {
+    return new Promise(resolve => {
+      const img = new Image();
+      const timer = setTimeout(() => resolve(null), 8000);
+      img.onload = () => { clearTimeout(timer); resolve(img); };
+      img.onerror = () => { clearTimeout(timer); resolve(null); };
+      img.src = url;
+    });
+  }
+
+  async function loadMemoryPhoto(day) {
+    if (!day || day.photo >= 0 || day.photoChecked) return;
+    day.photoChecked = true;
+    // Without a directory listing, try the date-based names when a day is hovered.
+    for (const extension of ['jpg','jpeg','png','webp']) {
+      const name = `${dateKey(day.date)}.${extension}`, path = `image/album/${name}`;
+      const img = await loadImage('./' + path);
+      if (!img) continue;
+      state.assets.set(path, img);
+      state.assets.set(`image/album/thumbnail/${name}`, img);
+      day.photo = 0; day.image = name;
+      return;
+    }
+  }
+
+  async function loadData(voyageCSV, instituteCSV) {
+    const parsed = parseData(voyageCSV, instituteCSV);
+    parsed.album = await discoverAlbum();
+    const [loaded] = await Promise.all([
+      Promise.all(assetRequests(parsed).map(async path => [path, await loadImage('./' + path)])),
+      Promise.all(Object.values(FONT).map(async family => {
+        try { await document.fonts.load(`24px ${family}`); }
+        catch (error) { console.warn(`FiveHundredDays: could not load ${family}. Check the original font files.`, error); }
+      }))
+    ]);
+    const days = buildDays(parsed);
+    const bubbleDates = selectBubbleDates(days);
+    state.assets = new Map(loaded.filter(([,img]) => img));
+    state.days = days;
+    state.bubbleDates = bubbleDates;
+    nextDay();
+  }
+
+  function nextDay() {
+    if (state.count >= state.days.length) { finish(); return; }
+    const day = state.days[state.count++];
+    if (day.bubbleIndex >= 0) {
+      state.bubbles.push({day, radius:280-15*(day.bubbleIndex%5), angle:0, opacity:0});
+    }
+    state.phase = day.travel ? 'travel' : 'day';
+    state.elapsed = 0;
+  }
+  function finish() {
+    if (state.count < state.days.length) {
+      state.bubbles = state.days.filter(day => day.bubbleIndex >= 0).map(day => ({
+        day, radius: 280-15*(day.bubbleIndex%5),
+        angle: 2*Math.PI*(BUBBLE_COUNT-1-day.bubbleIndex)/BUBBLE_COUNT, opacity: 1
+      }));
+      state.count = state.days.length;
+    }
+    state.phase = 'fade'; state.elapsed = 0;
+  }
+  function gallery() { state.phase = 'gallery'; state.elapsed = 0; state.selected = -1; }
+
+  function rotationProgress() {
+    const dates = state.bubbleDates;
+    if (dates.length < 2) return 0;
+    // Advance one evenly spaced bubble position over the actual calendar gap
+    // to the next selected date. Map travel holds the current calendar date.
+    const fraction = state.phase === 'day' ? Math.min(1, state.elapsed / DAY_DURATION) : 0;
+    const calendarDay = Math.min(state.days.length - 1, Math.max(0, state.count - 1 + fraction));
+    if (calendarDay <= dates[0]) return 0;
+    if (calendarDay >= dates[dates.length - 1]) return dates.length - 1;
+    let left = 0, right = dates.length - 1;
+    while (right - left > 1) {
+      const middle = Math.floor((left + right) / 2);
+      if (dates[middle] <= calendarDay) left = middle; else right = middle;
+    }
+    return left + (calendarDay - dates[left]) / (dates[right] - dates[left]);
+  }
+
+  function distance(a,b) {
+    if (!a || !b) return null;
+    const rad = Math.PI/180, lat1=a.y*rad,lat2=b.y*rad,delta=(a.x-b.x)*rad;
+    const cosine = Math.cos(lat1)*Math.cos(lat2)*Math.cos(delta)+Math.sin(lat1)*Math.sin(lat2);
+    return Math.floor(Math.acos(Math.max(-1,Math.min(1,cosine)))*6378);
+  }
+  function project(dot) {
+    return {x:132+(dot.x+124.32)/259.10*778, y:428.6+(dot.y-9.51)/(48.96-9.51)*(295.6-428.6)};
+  }
+  function text(value,x,y,size,color,align='left',font=FONT.condensed,outlined=false) {
+    ctx.font = `${size}px ${font}`; ctx.textAlign=align; ctx.textBaseline='alphabetic';
+    if (outlined) { ctx.strokeStyle='white'; ctx.lineWidth=3; ctx.lineJoin='round'; ctx.strokeText(String(value),x,y); }
+    ctx.fillStyle=color; ctx.fillText(String(value),x,y);
+  }
+  function image(path,x,y,w,h) {
+    const img = state.assets.get(path);
+    if (!img) return false;
+    ctx.drawImage(img,x,y,w ?? img.naturalWidth,h ?? img.naturalHeight); return true;
+  }
+  function roundedRect(x,y,w,h,r,color) {
+    ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+  }
+  function portrait(path,x,color) {
+    roundedRect(x-5,65,60,60,5,color);
+    image(path,x,70,50,50);
+  }
+  function header(day,tracy,casey,zone) {
+    ctx.fillStyle='white'; ctx.fillRect(0,0,WIDTH,MAP_TOP);
+    portrait('image/teddy-logo.jpg',100,BLUE); portrait('image/casey-logo.jpg',930,PINK);
+    const rounded = FONT.rounded;
+    text('Tracy',175,87,24,BLUE,'left',rounded); text('Casey',905,87,24,PINK,'right',rounded);
+    ctx.fillStyle=BLUE; ctx.fillRect(175,98,50,2); ctx.fillStyle=PINK; ctx.fillRect(855,98,50,2);
+    text(day.tracyInstitute,175,120,12,'#6583ef','left',FONT.institute); text(day.caseyInstitute,905,120,12,'#ef6583','right',FONT.institute);
+    text(displayDate(day.date),530,110,24,PURPLE); text(`${distance(tracy,casey) ?? '—'} km`,530,143,24,PURPLE);
+    const i = state.count;
+    text(`${i} ${i===1?'Day':'Days'}`,490,110,24,PURPLE,'right'); text(`${zone === null ? '—' : Math.round(Math.abs(zone))} h`,490,143,24,PURPLE,'right');
+    ctx.fillStyle=PURPLE; ctx.fillRect(509,92,2,50);
+  }
+  function marker(dot,color,labelSide,mixed=false) {
+    const p = project(dot), life=state.pulse%60;
+    ctx.beginPath(); ctx.arc(p.x,p.y,4,0,Math.PI*2); ctx.fillStyle=mixed ? '#b2c1ff' : color; ctx.fill(); ctx.strokeStyle='white'; ctx.lineWidth=1; ctx.stroke();
+    ctx.save(); ctx.globalAlpha=Math.max(0,1-life/32); ctx.beginPath(); ctx.arc(p.x,p.y,6+life/2,0,Math.PI*2); ctx.strokeStyle=mixed?BLUE:color; ctx.stroke(); ctx.restore();
+    text(dot.caption,p.x+(labelSide?10:-10),p.y+6,16,color,labelSide?'left':'right',FONT.rounded,true);
+  }
+  function bubblePath(day,large=false) {
+    if (day.photo>=0) return `image/album/${large?'':'thumbnail/'}${day.image}`;
+    return large ? `image/bubble/${day.image}` : `image/bubble/thumbnail/Cutting${day.image.slice(1)}`;
+  }
+  function bubble(b) {
+    const x=540-b.radius*Math.sin(b.angle), y=-210+b.radius*Math.cos(b.angle);
+    b.x=x; b.y=y;
+    ctx.save(); ctx.globalAlpha=b.opacity;
+    image(bubblePath(b.day),x-6,y-6,12,12);
+    ctx.restore();
+  }
+  function memory(day,index) {
+    const x=540,y=-210;
+    ctx.save(); ctx.beginPath(); ctx.arc(x,y,200,0,Math.PI*2); ctx.clip();
+    image(bubblePath(day,true),x-200,y-200,400,400);
+    ctx.restore();
+    ctx.beginPath(); ctx.arc(x,y,200,0,Math.PI*2); ctx.strokeStyle='#d5b3eb'; ctx.lineWidth=1.5; ctx.stroke();
+    const font=FONT.rounded;
+    text(`${index+1} ${index?'days':'day'}`,x,y-24,48,PURPLE,'center',FONT.condensed,true);
+    text(shortDate(day.date),x,y+125,16,PURPLE,'center',font,true);
+    text(day.tracy?.caption || '',x-10,y+150,16,BLUE,'right',font,true);
+    text(day.casey?.caption || '',x+10,y+150,16,PINK,'left',font,true); text('×',x,y+148,16,PURPLE,'center',font,true);
+    roundedRect(x-30,y+10,60,3,2,PURPLE);
+  }
+  function draw() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.max(1, Math.round(rect.width * dpr)), height = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+    ctx.setTransform(1,0,0,1,0,0); ctx.fillStyle='white'; ctx.fillRect(0,0,width,height);
+    viewport.scale = Math.min(rect.width / WIDTH, rect.height / HEIGHT);
+    viewport.x = (rect.width - WIDTH * viewport.scale) / 2;
+    viewport.y = (rect.height - HEIGHT * viewport.scale) / 2;
+    ctx.setTransform(dpr*viewport.scale,0,0,dpr*viewport.scale,dpr*viewport.x,dpr*viewport.y);
+    if (!state.days.length) return;
+    let day=state.days[Math.max(0,state.count-1)];
+    let t=state.phase==='travel'?ease(state.elapsed):1;
+    const position = (from, to) => to ? {...to,x:lerp((from || to).x,to.x,t),y:lerp((from || to).y,to.y,t)} : null;
+    const tracy=position(day.fromT,day.tracy), casey=position(day.fromC,day.casey);
+    const zone=tracy && casey ? lerp((day.fromT?.zone ?? tracy.zone)-(day.fromC?.zone ?? casey.zone),tracy.zone-casey.zone,t) : null;
+    const final=['fade','slide','gallery'].includes(state.phase);
+    const offset=state.phase==='slide'?ease(state.elapsed/2)*540:state.phase==='gallery'?540:0;
+    ctx.save(); ctx.translate(0,offset);
+    if (!final || state.phase==='fade') {
+      image('image/map.jpg',0,MAP_TOP);
+      ctx.fillStyle='white'; ctx.fillRect(0,MAP_TOP+(state.assets.get('image/map.jpg')?.naturalHeight || 420),WIDTH,HEIGHT);
+    }
+    header(day,tracy,casey,zone);
+    if (!final) {
+      // A shared destination becomes a shared marker only after arrival.
+      // Travelling together from the same place keeps the shared marker.
+      const arriving = state.phase === 'travel' && state.elapsed < 1;
+      const merged = tracy && casey && !day.parted && (!arriving || samePlace(day.fromT, day.fromC));
+      if (merged) marker(casey,PINK,true,true);
+      else {
+        if (tracy) marker(tracy,BLUE,!casey || tracy.x>=casey.x);
+        if (casey) marker(casey,PINK,!tracy || tracy.x<casey.x);
+      }
+    } else {
+      image('video/opening.png',340,-360,400,300);
+      if (state.phase==='fade') { ctx.fillStyle=`rgba(255,255,255,${ease(state.elapsed/2)})`; ctx.fillRect(0,MAP_TOP,WIDTH,HEIGHT); }
+    }
+    const rotation = rotationProgress();
+    state.bubbles.forEach(item => {
+      item.angle = 2 * Math.PI * (rotation - item.day.bubbleIndex) / BUBBLE_COUNT;
+      bubble(item);
+    });
+    if (state.phase==='gallery' && state.selected>=0) memory(state.bubbles[state.selected].day,state.bubbles[state.selected].day.dayIndex);
+    ctx.restore();
+  }
+  function tick(now) {
+    const delta=state.last ? Math.min((now-state.last)/1000,.1) : 0; state.last=now;
+    // Carry unused time into the next phase so each multiplier stays accurate.
+    let remaining = delta * state.speed;
+    while (remaining > 0 && state.days.length && state.count && state.phase !== 'gallery') {
+      const duration = state.phase === 'travel' ? 1 : state.phase === 'day' ? DAY_DURATION : 2;
+      const dt = Math.min(remaining, Math.max(0, duration - state.elapsed));
+      remaining -= dt; state.elapsed += dt; state.pulse += 60 * dt;
+      state.bubbles.forEach(b=>b.opacity=Math.min(1,b.opacity+dt*240/255));
+      if (state.elapsed < duration) break;
+      if (state.phase === 'travel') { state.phase = 'day'; state.elapsed = 0; }
+      else if (state.phase === 'day') nextDay();
+      else if (state.phase === 'fade') { state.phase = 'slide'; state.elapsed = 0; }
+      else if (state.phase === 'slide') gallery();
+    }
+    draw(); requestAnimationFrame(tick);
+  }
+
+  function hit(event) {
+    const rect=canvas.getBoundingClientRect();
+    const x=(event.clientX-rect.left-viewport.x)/viewport.scale, y=(event.clientY-rect.top-viewport.y)/viewport.scale;
+    let best=-1,dist=event.pointerType==='touch'?22:12;
+    state.bubbles.forEach((b,i)=>{const d=Math.hypot(x-b.x,y-b.y-540); if (d<dist) {best=i;dist=d;} });
+    return best;
+  }
+  canvas.addEventListener('pointermove',event=>{
+    if (state.phase!=='gallery' || event.pointerType==='touch') return;
+    const found=hit(event); canvas.style.cursor=found>=0?'pointer':'default';
+    state.selected=found;
+    if (found >= 0) loadMemoryPhoto(state.bubbles[found].day);
+  });
+  canvas.addEventListener('pointerdown',event=>{
+    if(state.phase!=='gallery') return; const found=hit(event);
+    state.selected=found;
+    if (found >= 0) loadMemoryPhoto(state.bubbles[found].day);
+  });
+  canvas.addEventListener('pointerleave',()=>state.selected=-1);
+  document.addEventListener('keydown',event=>{
+    if (state.count && event.key === 'K' && !['fade','slide','gallery'].includes(state.phase)) finish();
+  });
+  document.addEventListener('visibilitychange',()=>state.last=0);
+  requestAnimationFrame(tick);
+
+  // Both CSVs sit beside this HTML; font/, image/, and video/ are subfolders.
+  async function readCSV(filename) {
+    const response = await fetch('./' + filename);
+    if (!response.ok) throw new Error(`Could not load ${filename} (${response.status}).`);
+    return response.text();
+  }
+  Promise.all([readCSV('voyage.csv'), readCSV('institute_history.csv')])
+    .then(([voyageCSV, instituteCSV]) => loadData(voyageCSV, instituteCSV))
+    .catch(error => console.error('FiveHundredDays:', error));
+})();
+</script>
+</body>
+</html>
